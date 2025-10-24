@@ -72,6 +72,51 @@ class watchfolder{
             sleep(5);
         }
     }
+    public static function getActiveWatcherCount():int|false{
+        $watchers = self::getWatcherSettings();
+        if(!is_array($watchers)){
+            return false;
+        }
+
+        $count = 0;
+
+        foreach($watchers as $watcherName => $watcher){
+            if($watcher['active']){
+                $count++;
+            }
+        }
+
+        return $count;
+    }
+    public static function getWatcherSettings():array|false{
+        $watchers = settings::read('watchers');
+        if(!is_array($watchers)){
+            mklog(2, 'Failed to read watchers settings');
+            return false;
+        }
+        foreach($watchers as $watcherName => $watcher){
+            if(!is_string($watcherName) || !is_array($watcher)){
+                mklog(2, 'Found invalid data in watchers');
+                return false;
+            }
+
+            if(!self::validateData($watcher, [
+                "directory" => "string",
+                "fileTypes" => "array",
+                "interval" => "integer",
+                "stableCount" => "integer",
+                "active" => "boolean",
+                "creationActions" => "array",
+                "deletionActions" => "array"
+            ])){
+                mklog(2, 'Watcher ' . $watcherName . ' has missing settings, setting it to inactive');
+                $watchers[$watcherName]['active'] = false;
+                settings::set('watchers/' . $watcherName . '/active', false, true);
+            }
+        }
+
+        return $watchers;
+    }
     private static function runAction(array $action, array $vars, string $identifier):mixed{
         if(!isset($action['type'])){
             mklog(2, 'Action ' . $identifier . ' does not have a type');
@@ -344,35 +389,6 @@ class watchfolder{
         }
 
         return $fileActions;
-    }
-    private static function getWatcherSettings():array|false{
-        $watchers = settings::read('watchers');
-        if(!is_array($watchers)){
-            mklog(2, 'Failed to read watchers settings');
-            return false;
-        }
-        foreach($watchers as $watcherName => $watcher){
-            if(!is_string($watcherName) || !is_array($watcher)){
-                mklog(2, 'Found invalid data in watchers');
-                return false;
-            }
-
-            if(!self::validateData($watcher, [
-                "directory" => "string",
-                "fileTypes" => "array",
-                "interval" => "integer",
-                "stableCount" => "integer",
-                "active" => "boolean",
-                "creationActions" => "array",
-                "deletionActions" => "array"
-            ])){
-                mklog(2, 'Watcher ' . $watcherName . ' has missing settings, setting it to inactive');
-                $watchers[$watcherName]['active'] = false;
-                settings::set('watchers/' . $watcherName . '/active', false, true);
-            }
-        }
-
-        return $watchers;
     }
     private static function initWatchersData(array &$watchers):void{
         foreach($watchers as $watcherName => $doNotUseThisVariable){
