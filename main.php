@@ -1,13 +1,34 @@
 <?php
 class watchfolder{
     public static function command($line):void{
-        $lines = explode(" ", $line);
+        $lines = explode(" ", trim($line));
+        $action = strtolower($lines[0]);
 
-        if(strtolower($lines[0]) === "start"){
+        if($action === "start"){
             self::start();
         }
+        elseif($action === "stop"){
+            files::mkFile(self::tempPath("stop"), "", "w", true);
+            echo "A running watchfolder process will stop after its current pass\n";
+        }
+        elseif($action === "refresh"){
+            files::mkFile(self::tempPath("refreshsettings"), "", "w", true);
+            echo "A running watchfolder process will read its settings again after its current pass\n";
+        }
+        elseif($action === "list"){
+            $watchers = self::getWatcherSettings();
+            if(!is_array($watchers)){
+                echo "Failed to read the watchers settings\n";
+                return;
+            }
+            $rows = [];
+            foreach($watchers as $name => $watcher){
+                $rows[] = [$name, ($watcher['active'] ?? false) ? "yes" : "no", $watcher['directory'] ?? "", implode(",", $watcher['fileTypes'] ?? []), count($watcher['knownFiles'] ?? [])];
+            }
+            echo commandline_list::table(["Name"=>20, "Active"=>6, "Directory"=>50, "Types"=>20, "Known files"=>11], $rows);
+        }
         else{
-            echo "Unknown command\nUsage: watchfolder start\n";
+            echo "Unknown command\nUsage: watchfolder start|stop|refresh|list\n";
         }
     }
     public static function init():void{
@@ -26,6 +47,9 @@ class watchfolder{
             settings::set($settingName, $defaultValue, false);
         }
     }
+    /**
+     * Watches the folders of every active watcher until the stop file (watchfolder stop) is made.
+     */
     public static function start():void{
         mklog(1, 'Starting watchfolder watching process');
 
@@ -35,12 +59,15 @@ class watchfolder{
             return;
         }
         $lastSettingsRead = time();
-        
+
+        files::ensureFolder(self::tempPath());
+        @unlink(self::tempPath("stop"));
+
         self::initWatchersData($watchers);
 
         while(true){
-            foreach($watchers as $watcherName => $doNotUseThisVariable){
-                if(time() - $watchers[$watcherName]['lastCheckTime'] < $watchers[$watcherName]['interval'] || !$watchers[$watcherName]['active']){
+            foreach(array_keys($watchers) as $watcherName){
+                if(!$watchers[$watcherName]['active'] || time() - $watchers[$watcherName]['lastCheckTime'] < $watchers[$watcherName]['interval']){
                     continue;
                 }
 
@@ -50,23 +77,44 @@ class watchfolder{
                     settings::set('watchers/' . $watcherName . '/knownFiles', $watchers[$watcherName]['knownFiles'], true);
                     settings::set('watchers/' . $watcherName . '/lastCheckTime', $watchers[$watcherName]['lastCheckTime'], true);
                 }
+
+                if(is_file(self::tempPath("stop"))){
+                    break;
+                }
             }
 
-            if((settings::read('refreshSettings') && time() - $lastSettingsRead > settings::read('refreshSettingsInterval')) || (settings::read('enableSettingsRefreshFile') && is_file("temp/watchfolder/refreshsettings"))){
-                $watchers = self::getWatcherSettings();
-                if(is_array($watchers)){
-                    $lastSettingsRead = time();
-                    if(is_file("temp/watchfolder/refreshsettings")){
-                        unlink("temp/watchfolder/refreshsettings");
+            if(is_file(self::tempPath("stop"))){
+                @unlink(self::tempPath("stop"));
+                mklog(1, 'Stopping watchfolder watching process');
+                return;
+            }
+
+            $refreshFile = self::tempPath("refreshsettings");
+            if((settings::read('refreshSettings') && time() - $lastSettingsRead > settings::read('refreshSettingsInterval')) || (settings::read('enableSettingsRefreshFile') && is_file($refreshFile))){
+                $newWatchers = self::getWatcherSettings();
+                if(is_array($newWatchers)){
+                    // Keep what this process knows about watchers that are still there, the settings only have it when saveState is on.
+                    foreach($newWatchers as $watcherName => $newWatcher){
+                        if(isset($watchers[$watcherName]['knownFiles']) && ($newWatcher['directory'] ?? null) === ($watchers[$watcherName]['directory'] ?? null)){
+                            $newWatchers[$watcherName]['knownFiles'] = $watchers[$watcherName]['knownFiles'];
+                            $newWatchers[$watcherName]['lastCheckTime'] = $watchers[$watcherName]['lastCheckTime'];
+                            $newWatchers[$watcherName]['initialised'] = true;
+                        }
                     }
+                    $watchers = $newWatchers;
+                    self::initWatchersData($watchers);
+                    $lastSettingsRead = time();
+                    mklog(1, 'Read the watchers settings again');
                 }
                 elseif(settings::read('useOldSettingsOnReadFailure')){
                     mklog(2, 'Failed to get refresh watchers data, using old data');
+                    $lastSettingsRead = time();
                 }
                 else{
                     mklog(2, 'Failed to get refresh watchers data, closing watcher process');
                     return;
                 }
+                @unlink($refreshFile);
             }
 
             sleep(5);
@@ -80,7 +128,7 @@ class watchfolder{
 
         $count = 0;
 
-        foreach($watchers as $watcherName => $watcher){
+        foreach($watchers as $watcher){
             if($watcher['active']){
                 $count++;
             }
@@ -109,10 +157,15 @@ class watchfolder{
                 "creationActions" => "array",
                 "deletionActions" => "array"
             ])){
-                mklog(2, 'Watcher ' . $watcherName . ' has missing settings, setting it to inactive');
+                if(($watcher['active'] ?? false) === true){
+                    mklog(2, 'Watcher ' . $watcherName . ' has missing settings, setting it to inactive');
+                    settings::set('watchers/' . $watcherName . '/active', false, true);
+                }
                 $watchers[$watcherName]['active'] = false;
-                settings::set('watchers/' . $watcherName . '/active', false, true);
+                continue;
             }
+
+            $watchers[$watcherName]['fileTypes'] = array_map(fn($type) => strtolower((string) $type), $watcher['fileTypes']);
         }
 
         return $watchers;
@@ -134,7 +187,7 @@ class watchfolder{
                 $result = eval("return " . self::replaceStringWithVars($action['code'], $vars) . ";");
             }
             catch(Throwable $throwable){
-                mklog(2, "Failed to run code string for action " . $identifier . "(" . substr($throwable,0,strpos($throwable,"\n")) . ")");
+                mklog(2, "Failed to run code string for action " . $identifier . " (" . $throwable->getMessage() . ")");
                 $result = false;
             }
 
@@ -169,14 +222,21 @@ class watchfolder{
                 return false;
             }
 
-            return files::copyFile(self::replaceStringWithVars($action['source'], $vars), self::replaceStringWithVars($action['destination'], $vars));
+            $destination = self::replaceStringWithVars($action['destination'], $vars);
+            files::ensureFolder(dirname($destination));
+            return files::copyFile(self::replaceStringWithVars($action['source'], $vars), $destination);
         }
         elseif($action['type'] === "deleteFile"){
             if(!self::validateActionInputs($action, ["file"=>"string"], $identifier)){
                 return false;
             }
 
-            return unlink(self::replaceStringWithVars($action['file'], $vars));
+            $file = self::replaceStringWithVars($action['file'], $vars);
+            if(!@unlink($file)){
+                mklog(2, 'Action ' . $identifier . ' failed to delete ' . $file);
+                return false;
+            }
+            return true;
         }
         elseif($action['type'] === "logMessage"){
             if(!self::validateActionInputs($action, ["message"=>"string","level"=>"integer"], $identifier)){
@@ -186,24 +246,19 @@ class watchfolder{
             mklog($action["level"], "CustomMessage: " . self::replaceStringWithVars($action["message"], $vars));
             return true;
         }
+        elseif($action['type'] === "encodeVideo"){
+            return self::runEncodeVideo($action, $vars, $identifier);
+        }
         elseif($action['type'] === "ffmpegCommand"){
-            if(!self::validateActionInputs($action, ["source"=>"string","destination"=>"string","args"=>"string","allowFileCopy"=>"boolean"], $identifier)){
-                return false;
-            }
-
-            if(!class_exists('video_encoder')){
-                mklog(2, 'Cannot run action type ffmpegCommand as the video_encoder package is not installed');
-                return false;
-            }
-
-            return video_encoder::encode_video(self::replaceStringWithVars($action['source'], $vars), self::replaceStringWithVars($action['destination'], $vars), ["customArgs"=> self::replaceStringWithVars($action['args'], $vars)], $action['allowFileCopy']);
+            mklog(2, 'Action ' . $identifier . ' is an ffmpegCommand action, which no longer exists, change it to an encodeVideo action');
+            return false;
         }
         elseif($action['type'] === "runCommand"){
             if(!self::validateActionInputs($action, ["command"=>"string"], $identifier)){
                 return false;
             }
 
-            if(strtolower($action["command"]) === "exit"){
+            if(strtolower(trim($action["command"])) === "exit"){
                 return false;
             }
 
@@ -213,6 +268,87 @@ class watchfolder{
             mklog(2, 'Action ' . $identifier . ' has an unknown type');
             return false;
         }
+    }
+    /**
+     * Runs video_encoder::encodeVideo() on the file.
+     * Optional action settings:
+     *   preset:      a video_encoder preset, its inputs, outputs and options fill in anything the action does not set.
+     *   inputs:      encodeVideo's inputs, the first input's path is the file when it is not set.
+     *   outputs:     encodeVideo's outputs.
+     *   destination: the path of the first output when it is not set.
+     *   options:     encodeVideo's options.
+     * Every string in them can use the variables, e.g. "<fileName>".
+     */
+    private static function runEncodeVideo(array $action, array $vars, string $identifier):bool{
+        // Every installed package is loaded, so an old video_encoder can be there even though the dependency check skipped it.
+        $videoEncoderVersion = pkgmgr::getLoadedPackages()['video_encoder'] ?? null;
+        if(!class_exists('video_encoder') || !is_string($videoEncoderVersion)){
+            mklog(2, 'Cannot run action ' . $identifier . ' as the video_encoder package is not installed');
+            return false;
+        }
+        if(version_compare($videoEncoderVersion, '1.47.0', '<')){
+            mklog(2, 'Cannot run action ' . $identifier . ' as video_encoder ' . $videoEncoderVersion . ' is installed, it needs 1.47.0 or newer');
+            return false;
+        }
+
+        $parts = [];
+        foreach(['inputs', 'outputs', 'options'] as $part){
+            if(isset($action[$part]) && !is_array($action[$part])){
+                mklog(2, 'Action ' . $identifier . ' has an invalid ' . $part . ' setting');
+                return false;
+            }
+            $parts[$part] = $action[$part] ?? [];
+        }
+
+        if(isset($action['preset'])){
+            if(!is_string($action['preset'])){
+                mklog(2, 'Action ' . $identifier . ' has an invalid preset setting');
+                return false;
+            }
+            $preset = video_encoder::loadPreset($action['preset']);
+            if(!is_array($preset)){
+                mklog(2, 'Action ' . $identifier . ' failed to load preset ' . $action['preset']);
+                return false;
+            }
+            // The preset fills in what the action does not set, item by item (output 0 of the action fills into output 0 of the preset).
+            foreach(['inputs', 'outputs', 'options'] as $part){
+                $parts[$part] = array_replace_recursive($preset[$part], $parts[$part]);
+            }
+        }
+
+        if(empty($parts['inputs'])){
+            $parts['inputs'] = [["path" => "<file>"]];
+        }
+        elseif(is_array($parts['inputs'][0] ?? null) && !isset($parts['inputs'][0]['path'])){
+            $parts['inputs'][0]['path'] = "<file>";
+        }
+
+        if(isset($action['destination'])){
+            if(!is_string($action['destination'])){
+                mklog(2, 'Action ' . $identifier . ' has an invalid destination setting');
+                return false;
+            }
+            if(!isset($parts['outputs'][0]['path'])){
+                $parts['outputs'][0]['path'] = $action['destination'];
+            }
+        }
+
+        if(empty($parts['outputs'])){
+            mklog(2, 'Action ' . $identifier . ' has no outputs, set outputs, destination or a preset with outputs');
+            return false;
+        }
+
+        $inputs = self::replaceVarsInArray($parts['inputs'], $vars);
+        $outputs = self::replaceVarsInArray($parts['outputs'], $vars);
+        $options = self::replaceVarsInArray($parts['options'], $vars);
+
+        foreach($outputs as $output){
+            if(is_array($output) && isset($output['path']) && is_string($output['path'])){
+                files::ensureFolder(dirname($output['path']));
+            }
+        }
+
+        return video_encoder::encodeVideo($inputs, $outputs, $options);
     }
     private static function runActions(array $actions, array $vars, string $identifier):bool{
         foreach($actions as $actionId => $action){
@@ -232,6 +368,17 @@ class watchfolder{
         }
         return $string;
     }
+    private static function replaceVarsInArray(array $data, array $vars):array{
+        foreach($data as $key => $value){
+            if(is_string($value)){
+                $data[$key] = self::replaceStringWithVars($value, $vars);
+            }
+            elseif(is_array($value)){
+                $data[$key] = self::replaceVarsInArray($value, $vars);
+            }
+        }
+        return $data;
+    }
     private static function validateActionInputs(array $action, array $expected, string $identifier):bool{
         if(!self::validateData($action, $expected)){
             mklog(2, 'Action ' . $identifier . ' has a missing or invalid parameter');
@@ -247,33 +394,37 @@ class watchfolder{
         }
         return true;
     }
+    private static function tempPath(string $file=""):string{
+        return "temp" . DIRECTORY_SEPARATOR . "watchfolder" . ($file === "" ? "" : DIRECTORY_SEPARATOR . $file);
+    }
+    /**
+     * The files in a folder with one of the file types, as full paths.
+     */
     private static function getFiles(string $directory, array $types):array|false{
         if(!is_dir($directory)){
             mklog(2, 'Failed to read from nonexistant directory ' . $directory);
             return false;
         }
 
-        $directory = realpath($directory);
-        if(!is_string($directory)){
+        $realDirectory = realpath($directory);
+        if(!is_string($realDirectory)){
             mklog(2, 'Failed to get real path for ' . $directory);
             return false;
         }
 
-        $files = scandir($directory);
-        if(!is_array($files)){
-            mklog(2, 'Failed to get files from directory ' . $directory);
+        $names = scandir($realDirectory);
+        if(!is_array($names)){
+            mklog(2, 'Failed to get files from directory ' . $realDirectory);
             return false;
         }
 
-        $directory = preg_replace('/\/+/', '\\', $directory);
-        
-        foreach($files as $fileNumber => $fileName){
-            if(!in_array(strtolower(files::getFileExtension($fileName)), $types)){
-                unset($files[$fileNumber]);
+        $files = [];
+        foreach($names as $name){
+            $path = rtrim($realDirectory, '/\\') . DIRECTORY_SEPARATOR . $name;
+            if(!in_array(strtolower(pathinfo($name, PATHINFO_EXTENSION)), $types, true) || !is_file($path)){
                 continue;
             }
-
-            $files[$fileNumber] = $directory . "\\" . $fileName;
+            $files[] = $path;
         }
 
         return $files;
@@ -287,16 +438,27 @@ class watchfolder{
             return;
         }
 
+        if(!empty($fileActions)){
+            files::ensureFolder(self::tempPath());
+        }
+
         foreach($fileActions as $file => $creation){
-            $baseName = basename($file);
-            mklog(1, "Processing file " . $baseName . ($creation ? " creation" : " deletion"));
+            $file = (string) $file;
+            mklog(1, "Processing file " . basename($file) . ($creation ? " creation" : " deletion"));
 
             $vars = [
                 "file" => $file,
-                "tempFile" => getcwd() . "\\temp\\watchfolder\\" . time::millistamp(),
+                "fileDir" => dirname($file),
+                "fileBase" => basename($file),
+                "fileName" => pathinfo($file, PATHINFO_FILENAME),
+                "fileExt" => pathinfo($file, PATHINFO_EXTENSION),
+                "tempFile" => getcwd() . DIRECTORY_SEPARATOR . self::tempPath((string) floor(microtime(true) * 1000)),
+                "watcher" => $watcherName,
             ];
-            //Add escaped options for paths
-            foreach(["file","tempFile"] as $var){$vars[$var . 'Esc'] = str_replace("\\", "\\\\", $vars[$var]);}
+            //Add escaped options for paths, for use inside quoted strings in codeString actions
+            foreach(["file","tempFile"] as $var){
+                $vars[$var . 'Esc'] = str_replace("\\", "\\\\", $vars[$var]);
+            }
 
             if($creation){
                 $actionsResult = self::runActions($watcher['creationActions'], $vars, $watcherName . "-creation");
@@ -305,8 +467,7 @@ class watchfolder{
                 $actionsResult = self::runActions($watcher['deletionActions'], $vars, $watcherName . "-deletion");
             }
 
-            $tempFiles = glob($vars['tempFile'] . "*");
-            foreach($tempFiles as $tempFile){
+            foreach(glob($vars['tempFile'] . "*") ?: [] as $tempFile){
                 @unlink($tempFile);
             }
 
@@ -317,13 +478,21 @@ class watchfolder{
                 continue;
             }
 
+            // The file may have been moved or deleted by an action.
+            if(!isset($watcher['knownFiles'][$file])){
+                continue;
+            }
+
             if($actionsResult){
                 $watcher['knownFiles'][$file]['processed'] = true;
             }
             else{
                 $processAgain = settings::read('retryFailedFilesOnNextPass');
                 mklog(2, 'Failed to run actions for watcher ' . $watcherName . ' on file ' . $file . ($processAgain ? ', will try again later' : ''));
-                if(!$processAgain){
+                if($processAgain){
+                    $watcher['knownFiles'][$file]['stableChecks'] = 0;
+                }
+                else{
                     $watcher['knownFiles'][$file]['processed'] = true;
                 }
             }
@@ -337,31 +506,30 @@ class watchfolder{
         }
 
         $fileActions = [];
+        $currentLookup = array_flip($currentFiles);
 
         //deletion detection
         foreach($watcher['knownFiles'] as $knownFile => $knownFileStats){
-            if(!in_array($knownFile, $currentFiles)){
+            if(!isset($currentLookup[$knownFile])){
                 $fileActions[$knownFile] = false;
                 unset($watcher['knownFiles'][$knownFile]);
             }
         }
 
         foreach($currentFiles as $currentFile){
-            $baseName = basename($currentFile);
-
             if(isset($watcher['knownFiles'][$currentFile]) && $watcher['knownFiles'][$currentFile]['processed']){
                 continue;
             }
 
             clearstatcache(true, $currentFile);
-            $currentSize = filesize($currentFile);
+            $currentSize = @filesize($currentFile);
             if(!is_int($currentSize)){
                 mklog(2, 'Failed to read file size of ' . $currentFile);
                 continue;
             }
 
             if(!isset($watcher['knownFiles'][$currentFile])){
-                mklog(0, "Found new file: " . $baseName);
+                mklog(0, "Found new file: " . basename($currentFile));
 
                 $watcher['knownFiles'][$currentFile] = [
                     "processed" => false,
@@ -391,11 +559,16 @@ class watchfolder{
         return $fileActions;
     }
     private static function initWatchersData(array &$watchers):void{
-        foreach($watchers as $watcherName => $doNotUseThisVariable){
-            if(!settings::read("saveState")){
+        foreach(array_keys($watchers) as $watcherName){
+            if(!$watchers[$watcherName]['active']){
+                continue;
+            }
+
+            if(!settings::read("saveState") && !isset($watchers[$watcherName]['initialised'])){
                 unset($watchers[$watcherName]['knownFiles']);
                 unset($watchers[$watcherName]['lastCheckTime']);
             }
+            $watchers[$watcherName]['initialised'] = true;
 
             if(!isset($watchers[$watcherName]['knownFiles']) || !is_array($watchers[$watcherName]['knownFiles'])){
                 $watchers[$watcherName]['knownFiles'] = [];
@@ -412,7 +585,7 @@ class watchfolder{
                         $watchers[$watcherName]['knownFiles'][$startupFile] = [
                             "processed" => true,
                             "stableChecks" => 0,
-                            "lastFileSize" => filesize($startupFile)
+                            "lastFileSize" => (int) @filesize($startupFile)
                         ];
                     }
                 }

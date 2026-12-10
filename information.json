@@ -1,10 +1,21 @@
 {
-    "id_name": "watchfolder",
-    "name": "Folder watcher (Dev)",
-    "version": 3,
+    "id": "watchfolder",
+    "version": "2.0.0",
     "author": "tom",
-    "description": "Watches folders and performs actions on the files created inside",
-    "dependencies": {
-        "settings": 2
-    }
+    "name": "Folder watcher",
+    "dependencies": [
+        {
+            "id": "video_encoder",
+            "min": "1.47.0",
+            "optional": true
+        }
+    ],
+    "minCliVersion": "2.7.1",
+    "minPhpVersion": "8.3.0",
+    "operatingSystems": [
+        "windows",
+        "ubuntu"
+    ],
+    "architectures": [],
+    "description": "Watches folders and performs actions on the files created inside"
 }
